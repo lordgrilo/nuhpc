@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0 (2026-12-01)
+
+- **New `nuhpc overview`: the standing page and your own state on one screen.** It prints everything `nuhpc standing` shows (queue pressure against the live caps, every queue's load and waits, free GPUs, your account's fair share, advice) and adds three sections: **Your jobs** (queued and running, with the reason a waiting job waits or the time a running one has used), **Recent runs** (the state of your last five runs, from the local ledger) and **Disk** (how full the lab's folder is against its quota, from `df`). Everything comes from one read-only login-node call, about as slow as `standing` (roughly 15 s). `--json` carries the standing keys plus `jobs`, `runs` and `disk`; a section the cluster does not return is `null` and the page says so. `standing` itself is unchanged; `status` keeps meaning the state of your runs.
+- Internals: `standing_query` accepts extra named sections, the section splitter and the `sacct` run-state parser are now functions of their own (`split_sections`, `parse_run_states`), and `lab_dir` gives the folder `overview` measures (your group's folder, as for `nuhpc disk`).
+
 ## 0.8.3 (2026-11-10)
 
 - **The description covers everything nuhpc does, not only GPU work.** The README opening, the package description, `nuhpc --help` and the skill's trigger text now say that nuhpc runs Slurm jobs on GPUs or CPUs (tests, batch jobs, sweeps, packed CPU rows, vLLM, training) and also builds environments and the model cache, moves data, reports compute used, queue standing and fair share, and shows where disk space and the lab quota go. The diagram's "GPU nodes" is now "compute nodes". The skill's trigger text therefore also matches questions about the queue, usage and disk, which its steps already covered. Documentation and text only: no behaviour changed.

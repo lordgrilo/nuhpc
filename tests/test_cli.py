@@ -1382,3 +1382,144 @@ def test_a_failed_submission_that_left_no_job_still_fails(inproc, monkeypatch, c
     with pytest.raises(SystemExit):
         cli.main(["submit", "cmd", "-p", "cmd=true", "--partition", "short"])
     assert "Unexpected message received" in capsys.readouterr().err and cli.ledger_read()[-1]["run_id"].startswith("r1-")
+
+
+# ---- nuhpc overview: the standing page plus your jobs, your recent runs and the lab's disk, from one remote call ----
+
+JOBS = ["11101394_[0-6%4]|sweep-llama|gpu|PENDING|0:00|8:00:00|Priority", "11300001|a|short|RUNNING|1:02:03|2-00:00:00|c0123"]
+RUNS = ["100_0|COMPLETED|00:10:00|0:0", "100_1|FAILED|00:05:00|1:0", "100_2|RUNNING|00:20:00|0:0"]
+DISK = "gpfs 17592186044416 12094627905536 5497558138880 69% /projects"          # a 16 T quota with 11 T used
+ENTRIES = [{"run_id": "r1-20260101-000000", "job_id": "100", "n_tasks": 3}]
+
+
+def overview_out(jobs=JOBS, runs=RUNS, disk=(DISK,), **kw):
+    extra = {"jobs": jobs, "runs": runs, "disk": disk}
+    return standing_out(**kw) + "".join(f"{M} {k}\n" + "\n".join(v) + "\n" for k, v in extra.items() if v is not None)
+
+
+def overview(out=None, entries=ENTRIES):
+    out = overview_out() if out is None else out
+    return {**cli.parse_standing(out, {}), **cli.parse_overview(out, entries, "/projects/lab")}
+
+
+def test_the_standing_query_takes_extra_sections_after_its_own():
+    q = cli.standing_query(6, extra=[("jobs", "echo J")])
+    assert f'echo "{M} jobs"; echo J' in q and q.index(f"{M} waits") < q.index(f"{M} jobs") and q.endswith("true")
+    assert f"{M} jobs" not in cli.standing_query()                          # plain standing asks for nothing more
+
+
+def test_the_lab_folder_is_the_group_folder_above_user_dir():
+    assert cli.lab_dir({"user_dir": "/projects/lab/me.pi"}) == "/projects/lab"
+    assert cli.lab_dir({"user_dir": "/home/me"}) == "/home/me"                # no group folder above it: your own folder
+
+
+def test_overview_reads_your_jobs_recent_runs_and_the_lab_disk():
+    o = cli.parse_overview(overview_out(), ENTRIES, "/projects/lab")
+    assert o["jobs"][0] == {"job_id": "11101394_[0-6%4]", "name": "sweep-llama", "partition": "gpu", "state": "PENDING",
+                            "elapsed": "0:00", "limit": "8:00:00", "reason": "Priority"}
+    assert [(r["run_id"], r["state"], r["done"]) for r in o["runs"]] == [("r1-20260101-000000", "RUNNING", "2/3")]
+    assert o["disk"] == {"path": "/projects/lab", "size": 17592186044416, "used": 12094627905536, "free": 5497558138880, "pct": 69}
+
+
+def test_overview_says_which_section_the_cluster_did_not_return():
+    o = cli.parse_overview(without(overview_out(), "jobs", "runs", "disk"), ENTRIES, "/projects/lab")
+    assert o == {"jobs": None, "runs": None, "disk": None}                  # None: not returned; an empty list means nothing to show
+    empty = cli.parse_overview(overview_out(jobs=[], runs=[]), [], "/projects/lab")
+    assert empty["jobs"] == [] and empty["runs"] == []                      # no runs submitted from this machine: nothing was asked
+
+
+def test_overview_report_puts_the_extra_sections_between_fair_share_and_advice():
+    lines = cli.render_standing(overview(), width=100).splitlines()
+    assert lines[1].startswith("Explorer overview · cluster time 2026-10-16 10:00")
+    at = lambda title: next(i for i, l in enumerate(lines) if l.startswith("─") and f" {title} " in l)
+    assert at("Queue") < at("Cluster") < at("Fair share") < at("Your jobs") < at("Recent runs") < at("Disk") < at("Advice")
+    job = next(l for l in lines if "sweep-llama" in l)
+    assert "11101394_[0-6%4]" in job and "gpu" in job and "PENDING" in job and "Priority" in job            # a waiting job shows why
+    assert "1:02:03 of 2-00:00:00" in next(l for l in lines if l.strip().startswith("11300001"))              # a running one shows its time
+    assert "RUNNING" in next(l for l in lines if "r1-20260101-000000" in l) and "2/3" in next(l for l in lines if "r1-2026" in l)
+    disk = next(l for l in lines if "11 T of 16 T" in l)
+    assert "69%" in disk and "5 T free" in disk and "█" in disk
+    assert any("/projects/lab" in l and "nuhpc disk" in l for l in lines)
+    assert lines[-1].strip() == "--json for scripts · nuhpc standing has --users and --brief"
+
+
+def test_plain_standing_is_unchanged_by_the_overview_sections():
+    text = render(width=100)
+    assert text.splitlines()[1].startswith("Explorer standing") and "Your jobs" not in text and "Recent runs" not in text
+    assert "--users names the others · --brief one line · --json for scripts" in text
+
+
+def test_a_pending_jobs_long_reason_is_shortened_in_the_report_but_kept_in_the_data():
+    long = ["1|a|gpu-short|PENDING|0:00|2:00:00|ReqNodeNotAvail, UnavailableNodes:d[1002,1009,1027,4052-4055]",
+            "2|b|short|PENDING|0:00|2:00:00|Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions"]
+    s = overview(overview_out(jobs=long))
+    text = cli.render_standing(s, width=100)
+    assert "ReqNodeNotAvail" in text and "UnavailableNodes" not in next(l for l in text.splitlines() if l.strip().startswith("1 "))
+    assert any(l.strip().startswith("2 ") and l.rstrip().endswith("nodes down or reserved") for l in text.splitlines())
+    assert "UnavailableNodes" in s["jobs"][0]["reason"]
+
+
+def test_overview_lists_at_most_eight_jobs_and_counts_the_rest():
+    many = [f"{1000 + i}|job{i}|short|RUNNING|0:10|1:00:00|c{i}" for i in range(11)]
+    lines = cli.render_standing(overview(overview_out(jobs=many)), width=100).splitlines()
+    assert sum("of 1:00:00" in l for l in lines) == 8
+    assert any("+3 more" in l and "nuhpc queue" in l for l in lines)
+
+
+def test_overview_says_so_when_there_is_nothing_to_show_or_nothing_came_back():
+    quiet = cli.render_standing(overview(overview_out(jobs=[]), entries=[]), width=100)
+    assert "none queued or running" in quiet and "no runs submitted from this machine yet" in quiet
+    lost = cli.render_standing(overview(without(overview_out(), "jobs", "runs", "disk")), width=100)
+    assert "did not return your jobs" in lost and "did not return the run states" in lost and "did not return the disk figures" in lost
+
+
+@pytest.mark.parametrize("width", (50, 72, 100))
+def test_overview_never_runs_past_the_terminal_width(width):
+    assert all(len(shown(l)) <= width for l in cli.render_standing(overview(), color=True, width=width).splitlines())
+
+
+def test_overview_has_an_ascii_form_and_colours_change_only_the_escape_codes():
+    s = overview()
+    assert all(ord(c) < 128 for c in cli.render_standing(s, uni=False, width=100))
+    plain, coloured = cli.render_standing(s, width=100), cli.render_standing(s, color=True, width=100)
+    assert "\x1b[" not in plain and shown(coloured) == plain
+
+
+def test_a_nearly_full_disk_is_red_and_a_roomy_one_green():
+    full = DISK.replace("12094627905536 5497558138880", "16492674416640 1099511627776")          # 15 T used of 16 T
+    assert "\x1b[31m" in "".join(l for l in cli.render_standing(overview(overview_out(disk=(full,))), color=True, width=100).splitlines() if "15 T of 16 T" in l)
+    roomy = DISK.replace("12094627905536 5497558138880", "1099511627776 16492674416640")
+    assert "\x1b[32m" in "".join(l for l in cli.render_standing(overview(overview_out(disk=(roomy,))), color=True, width=100).splitlines() if "1 T of 16 T" in l)
+
+
+def test_overview_command_asks_the_cluster_once_and_prints_a_report_or_json(inproc, monkeypatch, capsys):
+    inproc([])                                           # the ledger holds one run: job 100, three tasks
+    calls = []
+
+    def fake_run(self, cmd, retry=True, input=None):
+        calls.append(cmd)
+        return overview_out()
+    monkeypatch.setattr(cli.Remote, "run", fake_run)
+    cli.main(["overview"])
+    out = capsys.readouterr().out
+    assert len(calls) == 1                               # standing's sections, your jobs, the runs' states and the disk: one login-node call
+    assert "squeue --me" in calls[0] and "sacct -X -n -P --format=JobID,State,Elapsed,ExitCode -j 100" in calls[0] and "df -P -B1" in calls[0]
+    assert "Explorer overview" in out and "sweep-llama" in out and "Recent runs" in out and "Disk" in out and "m.other" not in out
+    cli.main(["--json", "overview"])
+    d = json.loads(capsys.readouterr().out)
+    assert d["jobs"][0]["name"] == "sweep-llama" and d["runs"][0]["done"] == "2/3" and d["disk"]["pct"] == 69
+    assert d["fairshare"]["label"] == "POOR" and d["overall"] == "POOR"
+
+
+def test_overview_is_read_only_and_a_failed_connection_is_reported(inproc, monkeypatch, capsys):
+    inproc([])
+    q = cli.standing_query(6, extra=cli.overview_extra({"user_dir": "/projects/lab/me.pi"}, ENTRIES))
+    assert not any(w in q for w in ("scancel", "sbatch", "srun", "update", "modify", "delete", " rm ", "kill"))
+    assert "df -P -B1 /projects/lab 2>/dev/null" in q
+
+    def refused(self, cmd, retry=True, input=None):
+        raise cli.NuhpcError("command failed (255): ssh ...\nPermission denied (publickey).")
+    monkeypatch.setattr(cli.Remote, "run", refused)
+    with pytest.raises(SystemExit):
+        cli.main(["overview"])
+    assert "Permission denied" in capsys.readouterr().err

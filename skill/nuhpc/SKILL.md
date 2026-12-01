@@ -9,7 +9,7 @@ You reach the cluster only through `nuhpc`. Never call `ssh`, `scp`, `rsync` or 
 
 ## Workflow
 
-1. **Orient.** Run `nuhpc --json templates` to see the templates and their params (read the descriptions; don't guess). Run `nuhpc --json check` if you don't yet know whether SSH works.
+1. **Orient.** Run `nuhpc --json templates` to see the templates and their params (read the descriptions; don't guess). Run `nuhpc --json check` if you don't yet know whether SSH works. To show the human the whole picture at once (fair share, queues, their jobs, recent runs, disk), run `nuhpc overview`: a text page, `standing` plus those three sections. `nuhpc --json standing` stays the call for submit decisions.
 2. **Pick the mode by what you need.** The README's "Which mode?" table has the measured costs.
    - **Quick check** (does it import, does CUDA work, how long does one batch take):
      `nuhpc --json run --timeout 540 --code <dir> --profile a100x1 --partition gpu-short -- python probe.py`.

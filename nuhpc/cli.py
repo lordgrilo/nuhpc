@@ -771,11 +771,11 @@ def _gres(text: str) -> dict:
     return out
 
 
-def standing_query(window_h: float = 6) -> str:
+def standing_query(window_h: float = 6, extra=()) -> str:
     """Remote shell, one login-node call: who I am, the cluster clock, the per-partition caps, my queue, the fair-share
     tree, the priority of my pending jobs, the scheduler weights, and the cluster's own load (cores, GPUs, everyone's
-    queue, and when recent jobs started). Read-only, and it never fails as a whole: a section the cluster won't give
-    simply comes back empty."""
+    queue, and when recent jobs started), then any `extra` (name, shell command) sections, which `overview` uses. Read-only,
+    and it never fails as a whole: a section the cluster won't give simply comes back empty."""
     m = STANDING_MARK
     mins = int(round(window_h * 60))
     return "; ".join([
@@ -796,7 +796,21 @@ def standing_query(window_h: float = 6) -> str:
         f'echo "{m} cqueue"; squeue -h -a -o "%P|%T|%r|%V|%i|%u" 2>/dev/null',
         f'echo "{m} waits"; sacct -a -X -n -P -S now-{mins}minutes -E now -s R,CD,F,TO '
         "-o Partition,Submit,Eligible,Start 2>/dev/null",
+        *[f'echo "{m} {name}"; {cmd}' for name, cmd in extra],
         "true"])
+
+
+def split_sections(out: str) -> dict[str, list[str]]:
+    """The remote output by section: each `STANDING_MARK name` line starts one. A section the shell reached but that printed
+    nothing is an empty list; one that never ran is absent."""
+    sec, cur = {}, None
+    for line in out.splitlines():
+        if line.startswith(STANDING_MARK + " "):
+            cur = line[len(STANDING_MARK) + 1:].strip()
+            sec[cur] = []
+        elif cur and line.strip():
+            sec[cur].append(line.rstrip())
+    return sec
 
 
 def _num(x):
@@ -809,13 +823,7 @@ def _num(x):
 def parse_standing(out: str, cfg: dict, users: bool = False) -> dict:
     """The queue's pressure against the live caps, and the account's fair-share standing, each with a label
     (GOOD, OK, POOR) and an overall verdict. Colleagues are named only with users=True."""
-    sec, cur = {}, None
-    for line in out.splitlines():
-        if line.startswith(STANDING_MARK + " "):
-            cur = line[len(STANDING_MARK) + 1:].strip()
-            sec[cur] = []
-        elif cur and line.strip():
-            sec[cur].append(line.rstrip())
+    sec = split_sections(out)
     th = standing_thresholds(cfg)
     me = sec.get("me", [])
     user, account = (me[0].strip() if me else ""), (me[1].strip() if len(me) > 1 else "")
@@ -1103,7 +1111,8 @@ def render_standing(s: dict, color: bool = False, width: int = 80, uni: bool = T
     gq = max(8, min(gw, width - nw - 52))                        # gauge width on the queue and cluster rows
     users = f" · {f['n_users']} users" if f.get("n_users") else ""
     clock = f" · cluster time {s['cluster_time'].replace('T', ' ')}" if s["cluster_time"] else ""
-    out = ["", row(("Explorer standing", "bold"), (clock, "dim")), "",
+    overview = "jobs" in s              # `overview` adds your jobs, recent runs and the disk to the standing
+    out = ["", row(("Explorer overview" if overview else "Explorer standing", "bold"), (clock, "dim")), "",
            row("  ", (f"[{s['overall'].upper()}]", LABEL_STYLE.get(s["overall"], "dim"), "bold", "rev"), "  " + s["brief"].replace(", ", " · ")),
            row("  ", (f"{s['user'] or '?'} · account {s['account'] or '?'}{users}", "dim")), "", rule("Queue")]
     for p in q["partitions"]:
@@ -1175,14 +1184,99 @@ def render_standing(s: dict, color: bool = False, width: int = 80, uni: bool = T
             pr, n = f["priority"], sum(x["pending"] for x in q["partitions"])
             out.append(row((f"             {n} pending avg {pr['priority']:,} of {f['max_priority']:,} "
                             f"(fair share {pr['fairshare']:,}, age {pr['age']:,})", "dim")))
+    if overview:
+        out += ["", rule("Your jobs")]
+        jobs = s["jobs"]
+        if jobs is None:
+            out.append(row("  ", ("the cluster did not return your jobs (squeue)", "dim")))
+        elif not jobs:
+            out.append(row("  ", ("none queued or running", "dim")))
+        else:
+            top = jobs[:OVERVIEW_JOBS]
+            iw, pw = max(len(j["job_id"]) for j in top), max(len(j["partition"]) for j in top)
+            nmw = max(6, min(22, width - (2 + iw + 1 + 1 + pw + 1 + 9 + 1 + 18)))
+            for j in top:
+                running = j["state"] in RUN_STATES
+                out.append(row(f"  {j['job_id']:<{iw}} {j['name'][:nmw]:<{nmw}} {j['partition']:<{pw}} ",
+                               (f"{j['state']:<9}", "green" if running else "yellow"),
+                               (f" {j['elapsed']} of {j['limit']}" if running else f" {short_reason(j['reason'])}", "dim")))
+            if len(jobs) > len(top):
+                out.append(row("  ", (f"+{len(jobs) - len(top)} more (nuhpc queue lists them all)", "dim")))
+        out += ["", rule("Recent runs")]
+        runs = s["runs"]
+        if runs is None:
+            out.append(row("  ", ("the cluster did not return the run states (sacct)", "dim")))
+        elif not runs:
+            out.append(row("  ", ("no runs submitted from this machine yet", "dim")))
+        else:
+            rw = max(len(r["run_id"]) for r in runs)
+            for r in runs:
+                lab = ("green" if r["state"] == "COMPLETED" else "red" if r["state"] == "FINISHED_WITH_FAILURES"
+                       else "yellow" if r["state"] in ("PENDING", "SUBMITTED", "MIXED") else "cyan")
+                out.append(row(f"  {r['run_id']:<{rw}} ", (f"{r['state']:<22}", lab), f" {r['done']:>5}", (f"  job {r['job_id']}", "dim")))
+        out += ["", rule("Disk")]
+        d = s["disk"]
+        if d is None:
+            out.append(row("  ", ("the cluster did not return the disk figures (df)", "dim")))
+        else:
+            frac = d["used"] / d["size"] if d["size"] else 0.0
+            lab = "red" if frac >= 0.9 else "yellow" if frac >= 0.75 else "green"
+            out += [row("  ", (bar(frac, gw, uni), lab), f" {d['pct']}%", (f"  {diskview.fmt_size(d['used'])} of {diskview.fmt_size(d['size'])}"
+                                                                            f" · {diskview.fmt_size(d['free'])} free", "dim")),
+                    row("  ", (f"{d['path']} · nuhpc disk shows where it goes", "dim"))]
     if s["advice"]:
         out += ["", rule("Advice")]
         for a in s["advice"]:
             for i, text in enumerate(textwrap.wrap(a["text"], width - 4, break_on_hyphens=False, break_long_words=False)):
                 out.append(row(("  - " if i == 0 else "    ") + text))
-    out += ["", row(("  --users names the others · --brief one line · --json for scripts", "dim")), ""]
+    hint = ("--json for scripts · nuhpc standing has --users and --brief" if overview
+            else "--users names the others · --brief one line · --json for scripts")
+    out += ["", row((f"  {hint}", "dim")), ""]
     text = "\n".join(out)
     return text if uni else text.translate(ASCII)
+
+
+# --------------------------------------------------------------------------- overview
+
+OVERVIEW_RUNS = 5                  # recent runs `overview` shows
+OVERVIEW_JOBS = 8                  # of your queued and running jobs; the rest are counted
+JOB_COLS = ("job_id", "name", "partition", "state", "elapsed", "limit", "reason")    # the columns of squeue -o '%i|%j|%P|%T|%M|%l|%R'
+
+
+def short_reason(reason: str) -> str:
+    """A pending job's reason for display: the long node-down text is shortened as in the Queue section, and the node list dropped."""
+    r = reason.strip().strip("()")
+    return "nodes down or reserved" if r.startswith("Nodes required for job") else r.split(", UnavailableNodes")[0]
+
+
+def lab_dir(cfg: dict) -> str:
+    """The folder whose disk `overview` reports: your group's folder (the parent of user_dir) when there is one, as for `nuhpc disk`."""
+    parent = posixpath.dirname(user_dir(cfg))
+    return parent if parent.count("/") >= 2 else user_dir(cfg)
+
+
+def overview_extra(cfg: dict, entries: list[dict]) -> list[tuple[str, str]]:
+    """What `overview` asks beyond `standing`, in the same remote call: your jobs, the states of your recent runs, and the disk."""
+    extra = [("jobs", 'squeue --me -h -o "%i|%j|%P|%T|%M|%l|%R" 2>/dev/null'),
+             ("disk", f"timeout 10 df -P -B1 {shlex.quote(lab_dir(cfg))} 2>/dev/null | tail -1")]
+    if entries:
+        extra.append(("runs", run_states_query(entries) + " 2>/dev/null"))
+    return extra
+
+
+def parse_overview(out: str, entries: list[dict], path: str) -> dict:
+    """jobs, runs and disk from the extra sections. None means the cluster did not return that section; an empty list means
+    there was nothing to show (and no runs were asked about when none were submitted from this machine)."""
+    sec = split_sections(out)
+    jobs = None if "jobs" not in sec else [dict(zip(JOB_COLS, l.split("|"))) for l in sec["jobs"] if l.count("|") >= len(JOB_COLS) - 1]
+    runs = [] if not entries else None if "runs" not in sec else parse_run_states(entries, "\n".join(sec["runs"]))[0]
+    disk = None
+    for l in sec.get("disk", []):           # df -P -B1: Filesystem 1-blocks Used Available Capacity Mounted-on
+        f = l.split()
+        if len(f) >= 4 and all(x.isdigit() for x in f[1:4]):
+            size, used, free = (int(x) for x in f[1:4])
+            disk = {"path": path, "size": size, "used": used, "free": free, "pct": round(100 * used / size) if size else None}
+    return {"jobs": jobs, "runs": runs, "disk": disk}
 
 
 # --------------------------------------------------------------------------- commands
@@ -1366,10 +1460,16 @@ def cmd_submit(args, cfg, R, quiet=False, tasks=None):
     emit(result, args)
 
 
+def run_states_query(entries: list[dict]) -> str:
+    return f"sacct -X -n -P --format=JobID,State,Elapsed,ExitCode -j {','.join(e['job_id'] for e in entries)}"
+
+
 def run_states(entries: list[dict], R) -> tuple[list[dict], dict[str, list[int]]]:
     """Overall state per run from sacct, plus the array task ids that ended badly, per job id."""
-    ids = ",".join(e["job_id"] for e in entries)
-    out = R.run(f"sacct -X -n -P --format=JobID,State,Elapsed,ExitCode -j {ids}")
+    return parse_run_states(entries, R.run(run_states_query(entries)))
+
+
+def parse_run_states(entries: list[dict], out: str) -> tuple[list[dict], dict[str, list[int]]]:
     counts: dict[str, dict[str, int]] = {}
     failed: dict[str, list[int]] = {}
     for line in out.splitlines():
@@ -1628,6 +1728,18 @@ def cmd_standing(args, cfg, R):
         head, _, rest = s["verdict"].partition(" ")
         line = (f"\033[1;{STYLE[LABEL_STYLE.get(head, 'dim')]}m{head}\033[0m {rest}" if color else s["verdict"])
         return print(line if uni else line.translate(ASCII))
+    width = min(100, max(50, shutil.get_terminal_size((80, 24)).columns))
+    print(render_standing(s, color=color, width=width, uni=uni))
+
+
+def cmd_overview(args, cfg, R):
+    entries = ledger_read()[-OVERVIEW_RUNS:]
+    out = R.run(standing_query(standing_thresholds(cfg)["wait_window_h"], extra=overview_extra(cfg, entries)))
+    s = {**parse_standing(out, cfg), **parse_overview(out, entries, lab_dir(cfg))}
+    if args.json:
+        return emit(s, args)
+    color = use_color(sys.stdout.isatty(), os.environ)
+    uni = unicode_ok(os.environ, getattr(sys.stdout, "encoding", None))
     width = min(100, max(50, shutil.get_terminal_size((80, 24)).columns))
     print(render_standing(s, color=color, width=width, uni=uni))
 
@@ -2039,6 +2151,8 @@ def build_parser() -> argparse.ArgumentParser:
                                       "with a verdict (read-only, one login-node call)")
     p.add_argument("--users", action="store_true", help="name the other users in your account and their share of its usage")
     p.add_argument("--brief", action="store_true", help="print only the one-line verdict")
+    sub("overview", cmd_overview, "one page: the standing report (queue pressure, cluster load, fair share, advice) plus your "
+                                  "queued and running jobs, your recent runs and the lab's disk (read-only, one login-node call)")
     p = sub("push", cmd_push, "upload data to the work root's data/ folder")
     p.add_argument("local")
     p.add_argument("--project", help="use this declared project's work root")

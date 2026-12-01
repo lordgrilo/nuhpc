@@ -277,6 +277,7 @@ Explorer standing · cluster time 2026-10-16 10:00
 - **Fair share** is the account's, so it is the lab's. `GOOD` is a factor of 0.5 or more, `OK` 0.25 or more, `POOR` below that. The report shows how your account's use compares with its equal share, its rank among all accounts, and how the account's use splits between you and the rest (names only with `--users`).
 - The overall verdict is the worse of queue and fair share. A `POOR` fair share costs nothing while the cluster has free resources; it shows as longer waits for scarce GPUs.
 - **Advice** appears when something should change: a cap holding jobs back (pack rows), a `POOR` or `OK` fair share (right-size, pilot, set `--time` from measurements), a busy queue (ask for a shorter `--time`; do not cancel and resubmit) and GPU types with no free card. In the JSON each item is `{code, kind, text}`; `kind` is `plan` when how you use the cluster has to change and `note` when it only affects what to ask for.
+- **`nuhpc overview`** is this page with three more sections, from the same single call: **Your jobs** (what is queued or running, and why a waiting job waits), **Recent runs** (the state of your last five runs) and **Disk** (how full the lab's folder is, against its quota; `nuhpc disk` shows where it goes). `--json` has everything `standing` has plus `jobs`, `runs` and `disk`; a section the cluster did not return is `null`. Use `standing` for `--users` and `--brief`.
 - `--brief` prints just the verdict line; `--json` has everything, including a short `brief` string for status lines. The cut-offs are in an optional `[standing]` table of the config: `wait_hours`, `near_cap`, `fairshare_good`, `fairshare_low`, `wait_window_h`, `cluster_wait_ok_min`, `cluster_wait_poor_min`. Piped, redirected or with `NO_COLOR` set it is plain text, `FORCE_COLOR=1` colours it anyway (for a pager), and a non-UTF-8 locale gets an ASCII form.
 
 **Improving fair share.** It is computed from what your account's jobs *allocate*, in billed CPU-hours (a GPU-hour counts about 100), and the usage halves every 7 days. So:
@@ -413,6 +414,7 @@ Model size drives queue time more than anything else: one A100-80GB or H200 job 
 | `nuhpc cancel RUN [--task i]` | `scancel` a whole run or one array task |
 | `nuhpc runs` / `nuhpc queue` | local ledger / your jobs in `squeue` |
 | `nuhpc standing [--users] [--brief]` | your queues against the live caps, how busy the cluster is (waits, load, free GPUs), and your account's fair share, with a GOOD / OK / POOR verdict and advice (see Where you stand) |
+| `nuhpc overview` | one page: everything `standing` shows plus your queued and running jobs, your last five runs and the lab folder's disk, in one read-only call |
 | `nuhpc push LOCAL [REL] [--project P] [--globus]` | upload data to `<work root>/data/REL` |
 | `nuhpc pull REL [LOCAL] [--project P] [--globus]` | download a path relative to the work root |
 | `nuhpc ls [REL] [--project P]` | list a directory under the work root |
